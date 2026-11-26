@@ -52,7 +52,7 @@ def run():
     except Exception:
         raise SystemExit("Не удалось подключиться к Telegram. Проверьте BOT_TOKEN и сеть.")
     probe_kimi()
-    print("Проверочная версия готова. Напишите боту /start в личку. Сообщения групп не сохраняются.", flush=True)
+    print("Версия 0.2 готова: /start, /status, /id в личке. Сообщения групп не сохраняются.", flush=True)
     offset = None
     while not STOP.is_set():
         try:
@@ -65,8 +65,12 @@ def run():
                 message = update.get("message", {})
                 chat = message.get("chat", {})
                 command = message.get("text", "").split(maxsplit=1)[0:1]
+                if chat.get("type") == "private" and command and command[0].split("@")[0] == "/id":
+                    user_id = message.get("from", {}).get("id")
+                    if user_id is not None:
+                        api("sendMessage", {"chat_id": chat["id"], "text": f"Твой Telegram ID: {user_id}\nПередай это число для настройки доступа к боту."})
                 if chat.get("type") == "private" and command and command[0].split("@")[0] in {"/start", "/status"}:
-                    api("sendMessage", {"chat_id": chat["id"], "text": "Симуро — секретарь подключён к Telegram. Это проверочная версия: переписка групп пока не сохраняется, ИИ и сводки ещё не включены."})
+                    api("sendMessage", {"chat_id": chat["id"], "text": "Симуро — секретарь подключён к Telegram. Версия 0.2.\n/id — показать твой Telegram ID.\nПереписка групп пока не сохраняется, ИИ и сводки ещё не включены."})
         except urllib.error.HTTPError as exc:
             if exc.code in (401, 409):
                 raise SystemExit(f"Telegram HTTP {exc.code}: проверьте токен или второй запущенный экземпляр бота.")
