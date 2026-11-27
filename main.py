@@ -12,6 +12,8 @@ import urllib.request
 
 
 STOP = threading.Event()
+MENU = {"keyboard": [["📊 Статус", "📝 Сводка за сутки"], ["👥 Группы", "❓ Помощь"]], "resize_keyboard": True, "is_persistent": True}
+CONFIRM_MENU = {"keyboard": [["📨 Сформировать и отправить"], ["↩️ В меню"]], "resize_keyboard": True}
 SOURCES = {-5435092279: "Сценарная", -5443016557: "Режиссёрская"}
 DESTINATION = -1004268121048
 MOSCOW = timezone(timedelta(hours=3))
@@ -178,6 +180,10 @@ def run():
     base = "https://api.telegram.org/bot" + token + "/"
 
     def api(method, payload=None, timeout=15):
+        if method == "sendMessage":
+            payload = dict(payload or {})
+            if str(payload.get("chat_id")) == os.environ.get("ADMIN_USER_ID", "").strip():
+                payload.setdefault("reply_markup", MENU)
         result = request(base + method, payload or {}, timeout)
         if not result.get("ok"):
             raise RuntimeError("Telegram API returned an error")
@@ -199,8 +205,9 @@ def run():
         raise SystemExit("Задайте числовой ADMIN_USER_ID в Bothost.")
     started_at = int(time.time())
     last_test = -float("inf")
+    summary_confirmation = 0
     db = open_registry(os.environ.get("DATA_DIR", "/app/data"))
-    print("Версия 0.6: ежедневная сводка в 20:00 МСК включена.", flush=True)
+    print("Версия 0.7: меню с кнопками включено. Автосводка в 20:00 МСК.", flush=True)
     offset = None
     while not STOP.is_set():
         try:
@@ -214,7 +221,25 @@ def run():
                 remember_chat(db, chat)
                 save_message(db, message)
                 offset = update["update_id"] + 1
-                command = message.get("text", "").split(maxsplit=1)[0:1]
+                text_input = message.get("text", "").strip()
+                owner_private = chat.get("type") == "private" and str(message.get("from", {}).get("id", "")) == admin_id
+                if owner_private and text_input == "📝 Сводка за сутки":
+                    summary_confirmation = time.monotonic() + 120
+                    api("sendMessage", {"chat_id":chat["id"], "text":"Собрать сводку за последние 24 часа и опубликовать в «Симуро — сводки с полей»?\nИспользуется платный API Kimi. Это дополнительная сводка; расписание на 20:00 сохранится.", "reply_markup":CONFIRM_MENU})
+                    continue
+                if owner_private and text_input == "📨 Сформировать и отправить":
+                    if time.monotonic() > summary_confirmation:
+                        api("sendMessage", {"chat_id":chat["id"],"text":"Нажми «Сводка за сутки» заново — подтверждение действует две минуты."})
+                        continue
+                    summary_confirmation = 0
+                    text_input = "/summary"
+                labels = {"📊 Статус":"/status", "👥 Группы":"/chats", "❓ Помощь":"/help", "↩️ В меню":"/start"}
+                if owner_private:
+                    text_input = labels.get(text_input, text_input)
+                command = text_input.split(maxsplit=1)[0:1]
+                if owner_private and command and command[0] == "/help":
+                    api("sendMessage", {"chat_id":chat["id"],"text":"Симуро — секретарь\n\n📊 Статус — сохранённые сообщения и расписание.\n📝 Сводка за сутки — дополнительная выжимка в канал через Kimi.\n👥 Группы — подключённые чаты.\n\nАвтосводка: ежедневно в 20:00 МСК, если есть рабочие обновления. Кнопки работают только в нашей личной переписке.\n\nСохраняю новые сообщения сценарной и режиссёрской групп. Голосовые и файлы не расшифровываю. Переписка для сводки передаётся Kimi."})
+                    continue
                 if chat.get("type") == "private" and command and command[0].split("@")[0] == "/summary":
                     if str(message.get("from", {}).get("id", "")) != admin_id:
                         api("sendMessage", {"chat_id": chat["id"], "text": "Команда доступна только владельцу бота."})
@@ -280,7 +305,7 @@ def run():
                 if chat.get("type") == "private" and command and command[0].split("@")[0] in {"/start", "/status"}:
                     counts = db.execute("SELECT chat_id,count(*) FROM messages GROUP BY chat_id").fetchall()
                     stats = "\n".join(f"{SOURCES.get(cid, str(cid))}: {n} сообщений" for cid,n in counts) or "Пока нет сохранённых сообщений."
-                    api("sendMessage", {"chat_id": chat["id"], "text": "Симуро — секретарь. Версия 0.6.\nАвтосводка: ежедневно в 20:00 МСК (если есть рабочие обновления).\n/id — твой ID.\n/test — тест Kimi.\n/chats — список чатов.\n/summary — сводка за 24 часа в канал.\nКоманды ИИ и список чатов доступны владельцу.\nСбор новых сообщений двух рабочих групп включён. Голосовые не расшифровываются." + ("\n\n" + stats if str(message.get("from", {}).get("id", "")) == admin_id else "")})
+                    api("sendMessage", {"chat_id": chat["id"], "text": "Симуро — секретарь · 0.7\n\nСобираю сообщения сценарной и режиссёрской групп.\nСводки — в канале «Симуро — сводки с полей».\n\n🕗 Ежедневно в 20:00 МСК, если есть рабочие обновления.\nГолосовые и вложения пока не расшифровываются." + ("\n\n" + stats + "\n\nВыбери действие кнопками ниже." if owner_private else "")})
         except urllib.error.HTTPError as exc:
             if exc.code in (401, 409):
                 raise SystemExit(f"Telegram HTTP {exc.code}: проверьте токен или второй запущенный экземпляр бота.")
