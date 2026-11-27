@@ -2,6 +2,8 @@
 import json
 import os
 import signal
+import sqlite3
+from pathlib import Path
 import threading
 import time
 import urllib.error
@@ -9,6 +11,22 @@ import urllib.request
 
 
 STOP = threading.Event()
+
+
+def open_registry(directory):
+    Path(directory).mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(str(Path(directory) / "registry.sqlite3"))
+    db.execute("CREATE TABLE IF NOT EXISTS chats (id INTEGER PRIMARY KEY, title TEXT NOT NULL, kind TEXT NOT NULL)")
+    db.commit()
+    return db
+
+
+def remember_chat(db, chat):
+    if chat.get("type") not in {"group", "supergroup", "channel"}:
+        return
+    with db:
+        db.execute("INSERT INTO chats VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, kind=excluded.kind",
+                   (chat["id"], chat.get("title", "Без названия"), chat["type"]))
 
 
 def request(url, payload=None, timeout=15, headers=None):
@@ -82,19 +100,34 @@ def run():
         raise SystemExit("Задайте числовой ADMIN_USER_ID в Bothost.")
     started_at = int(time.time())
     last_test = -float("inf")
-    print("Версия 0.3 готова: /test доступен только администратору. Сообщения групп не сохраняются.", flush=True)
+    db = open_registry(os.environ.get("DATA_DIR", "/app/data"))
+    print("Версия 0.4 готова: /chats показывает ID замеченных групп и каналов. Содержимое переписки не сохраняется.", flush=True)
     offset = None
     while not STOP.is_set():
         try:
-            payload = {"timeout": 25, "allowed_updates": ["message"]}
+            payload = {"timeout": 25, "allowed_updates": ["message", "channel_post", "my_chat_member"]}
             if offset is not None:
                 payload["offset"] = offset
             updates = api("getUpdates", payload, timeout=35)
             for update in updates:
                 offset = update["update_id"] + 1
-                message = update.get("message", {})
+                message = update.get("message") or update.get("channel_post") or update.get("my_chat_member", {})
                 chat = message.get("chat", {})
+                remember_chat(db, chat)
                 command = message.get("text", "").split(maxsplit=1)[0:1]
+                if chat.get("type") == "private" and command and command[0].split("@")[0] == "/chats":
+                    if str(message.get("from", {}).get("id", "")) != admin_id:
+                        api("sendMessage", {"chat_id": chat["id"], "text": "Команда доступна только владельцу бота."})
+                        continue
+                    rows = db.execute("SELECT id, title, kind FROM chats ORDER BY title").fetchall()
+                    lines = ["Замеченные чаты (сбор переписки ещё не включён):"]
+                    for cid, title, kind in rows:
+                        lines.append(f"\n{title}\nТип: {kind}\nID: {cid}")
+                    if not rows:
+                        lines.append("Напиши новое сообщение в каждой рабочей группе и опубликуй сообщение в канале, затем повтори /chats.")
+                    text = "\n".join(lines)
+                    for pos in range(0, len(text), 3500):
+                        api("sendMessage", {"chat_id": chat["id"], "text": text[pos:pos + 3500]})
                 if chat.get("type") == "private" and command and command[0].split("@")[0] == "/test":
                     if str(message.get("from", {}).get("id", "")) != admin_id:
                         api("sendMessage", {"chat_id": chat["id"], "text": "Команда доступна только владельцу бота."})
@@ -113,7 +146,7 @@ def run():
                     if user_id is not None:
                         api("sendMessage", {"chat_id": chat["id"], "text": f"Твой Telegram ID: {user_id}\nПередай это число для настройки доступа к боту."})
                 if chat.get("type") == "private" and command and command[0].split("@")[0] in {"/start", "/status"}:
-                    api("sendMessage", {"chat_id": chat["id"], "text": "Симуро — секретарь подключён к Telegram. Версия 0.3.\n/id — твой Telegram ID.\n/test — тест Kimi (только владелец).\nПереписка групп пока не сохраняется, сводки в канал ещё не включены."})
+                    api("sendMessage", {"chat_id": chat["id"], "text": "Симуро — секретарь подключён к Telegram. Версия 0.4.\n/id — твой Telegram ID.\n/test — тест Kimi (только владелец).\n/chats — ID групп и каналов (только владелец).\nСодержимое переписки пока не сохраняется, сводки в канал ещё не включены."})
         except urllib.error.HTTPError as exc:
             if exc.code in (401, 409):
                 raise SystemExit(f"Telegram HTTP {exc.code}: проверьте токен или второй запущенный экземпляр бота.")
