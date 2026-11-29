@@ -89,19 +89,25 @@ def media_step(db, token, key):
         return False
     with db:
         db.execute("UPDATE media SET state='processing',note='Запрос начат',created=? WHERE chat_id=? AND message_id=?",(now,cid,mid))
+    stage='получение файла Telegram'
     try:
         meta=request('https://api.telegram.org/bot'+token+'/getFile',{'file_id':fid})
         if not meta.get('ok'):
             raise ValueError('Telegram не выдал файл')
         path=meta['result']['file_path']
         suffix=Path(path).suffix.lower()
+        if suffix == '.oga':
+            suffix = '.ogg'
         if suffix not in {'.flac','.mp3','.mp4','.mpeg','.mpga','.m4a','.ogg','.wav','.webm'}:
-            raise ValueError('Формат записи пока не поддерживается')
+            raise ValueError('Формат записи пока не поддерживается: '+suffix)
+        stage='скачивание из Telegram'
         with urllib.request.urlopen('https://api.telegram.org/file/bot'+token+'/'+path,timeout=40) as response:
             data=response.read(15_000_001)
         if len(data)>15_000_000:
             raise ValueError('Файл больше 15 МБ')
+        stage='распознавание Groq'
         text=groq_transcribe(data,suffix,key)
+        stage='сохранение текста'
         with db:
             original=db.execute('SELECT body FROM messages WHERE chat_id=? AND message_id=?',(cid,mid)).fetchone()
             if original:
@@ -109,10 +115,17 @@ def media_step(db, token, key):
                 db.execute('UPDATE messages SET body=? WHERE chat_id=? AND message_id=?',(body+'\n[Расшифровка речи; возможны ошибки распознавания]\n'+text,cid,mid))
             db.execute("UPDATE media SET state='done',note=? WHERE chat_id=? AND message_id=?",(text,cid,mid))
     except urllib.error.HTTPError as exc:
-        note=f'HTTP {exc.code}: проверь ключ, доступ и лимиты Groq/Telegram. Автоповтора нет.'
+        note=f'{stage}: HTTP {exc.code}. Проверь ключ, доступ и лимиты. Автоповтора нет.'
+        with db: db.execute("UPDATE media SET state='failed',note=? WHERE chat_id=? AND message_id=?",(note,cid,mid))
+    except ValueError as exc:
+        note=f'{stage}: {exc}. Автоповтора нет.'
+        with db: db.execute("UPDATE media SET state='failed',note=? WHERE chat_id=? AND message_id=?",(note,cid,mid))
+    except urllib.error.URLError:
+        note=f'{stage}: ошибка сетевого соединения или сертификата. Автоповтора нет.'
         with db: db.execute("UPDATE media SET state='failed',note=? WHERE chat_id=? AND message_id=?",(note,cid,mid))
     except Exception:
-        with db: db.execute("UPDATE media SET state='failed',note='Ошибка загрузки или распознавания. Автоповтора нет.' WHERE chat_id=? AND message_id=?",(cid,mid))
+        note=f'{stage}: внутренняя ошибка. Автоповтора нет.'
+        with db: db.execute("UPDATE media SET state='failed',note=? WHERE chat_id=? AND message_id=?",(note,cid,mid))
     return True
 
 
@@ -454,7 +467,7 @@ def run():
     db = open_registry(os.environ.get("DATA_DIR", "/app/data"))
     worker=threading.Thread(target=media_worker,args=(os.environ.get('DATA_DIR','/app/data'),token),daemon=True)
     worker.start()
-    print("Версия 0.9: очередь распознавания речи Groq включена.", flush=True)
+    print("Версия 0.9.1: очередь распознавания речи Groq включена.", flush=True)
     offset = None
     while not STOP.is_set():
         try:
@@ -567,7 +580,7 @@ def run():
                 if chat.get("type") == "private" and command and command[0].split("@")[0] in {"/start", "/status"}:
                     counts = db.execute("SELECT s.label,count(m.message_id) FROM sources s LEFT JOIN messages m ON m.chat_id=s.id WHERE s.active=1 GROUP BY s.id").fetchall()
                     stats = "\n".join(f"{cid}: {n} сообщений" for cid,n in counts) or "Пока нет сохранённых сообщений."
-                    api("sendMessage", {"chat_id": chat["id"], "text": "Симуро — секретарь · 0.9\n\nСобираю сообщения подключённых групп.\nСводки — в канале «Симуро — сводки с полей».\n\n🕗 Ежедневно в 20:00 МСК, если есть рабочие обновления.\nDOCX и текстовые PDF читаются. Голосовые, аудио и речь в видео распознаются через Groq. Сканы пока не читаются." + ("\n\n" + stats + "\n\nВыбери действие кнопками ниже." if owner_private else "")})
+                    api("sendMessage", {"chat_id": chat["id"], "text": "Симуро — секретарь · 0.9.1\n\nСобираю сообщения подключённых групп.\nСводки — в канале «Симуро — сводки с полей».\n\n🕗 Ежедневно в 20:00 МСК, если есть рабочие обновления.\nDOCX и текстовые PDF читаются. Голосовые, аудио и речь в видео распознаются через Groq. Сканы пока не читаются." + ("\n\n" + stats + "\n\nВыбери действие кнопками ниже." if owner_private else "")})
         except urllib.error.HTTPError as exc:
             if exc.code in (401, 409):
                 raise SystemExit(f"Telegram HTTP {exc.code}: проверьте токен или второй запущенный экземпляр бота.")
