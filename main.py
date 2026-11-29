@@ -15,7 +15,7 @@ import xml.etree.ElementTree as ET
 
 
 STOP = threading.Event()
-MENU = {"keyboard": [["📊 Статус", "📝 Сводка за сутки"], ["👥 Группы", "❓ Помощь"]], "resize_keyboard": True, "is_persistent": True}
+MENU = {"keyboard": [["📊 Статус", "📝 Сводка за сутки"], ["👥 Группы", "📎 Документы"], ["❓ Помощь"]], "resize_keyboard": True, "is_persistent": True}
 CONFIRM_MENU = {"keyboard": [["📨 Сформировать и отправить"], ["↩️ В меню"]], "resize_keyboard": True}
 SOURCES = {-5435092279: "Сценарная", -5443016557: "Режиссёрская"}
 DESTINATION = -1004268121048
@@ -47,13 +47,32 @@ def save_message(db, message, extracted=None):
     body = message.get("text") or message.get("caption") or ""
     if extracted:
         body += "\n" + extracted
-    if any(k in message for k in ("voice", "audio", "video", "video_note", "document", "photo", "sticker")):
+    if not extracted and any(k in message for k in ("voice", "audio", "video", "video_note", "document", "photo", "sticker")):
         body += "\n[Вложение: содержимое не расшифровано]"
     if not body or body.startswith("/"):
         return
     with db:
         db.execute("INSERT INTO messages VALUES (?,?,?,?,?) ON CONFLICT(chat_id,message_id) DO UPDATE SET author=excluded.author,body=excluded.body",
                    (cid, message["message_id"], message["date"], author, body))
+
+
+def document_report(db):
+    rows = db.execute("SELECT m.message_id,m.date,m.body,s.label FROM messages m JOIN sources s ON s.id=m.chat_id WHERE m.body LIKE '%[Документ %' ORDER BY m.date DESC,m.message_id DESC LIMIT 8").fetchall()
+    if not rows:
+        return "Сохранённых документов не найдено. Отправь DOCX/PDF именно файлом в подключённую группу после обновления бота."
+    sections = ["Последние документы из базы (без обращения к Kimi):"]
+    for mid,date,body,label in rows:
+        pos = body.find('[Документ ')
+        content = body[pos:]
+        header,_,text = content.partition('\n')
+        stamp = datetime.fromtimestamp(date,MOSCOW).strftime('%d.%m %H:%M')
+        if ' НЕ ПРОЧИТАН:' in header:
+            info = header
+        else:
+            text = text.replace('[Вложение: содержимое не расшифровано]','').strip()
+            info = f"{header}\nТекст извлечён: {len(text)} символов.\nНачало: {text[:220]}"
+        sections.append(f"{label} · {stamp} · сообщение {mid}\n{info}")
+    return '\n\n'.join(sections)
 
 
 def extract_document(data, filename):
@@ -208,7 +227,7 @@ def handle_groups(db, api, chat_id, text, state):
     if text == "↩️ В меню":
         state.clear()
         return False
-    if text in {"📊 Статус","📝 Сводка за сутки","❓ Помощь","/start","/status","/help","/summary","/test"}:
+    if text in {"📊 Статус","📝 Сводка за сутки","📎 Документы","/documents","❓ Помощь","/start","/status","/help","/summary","/test"}:
         state.clear()
         return False
     if text in state.get("choices", {}):
@@ -326,7 +345,7 @@ def run():
     summary_confirmation = 0
     group_state = {}
     db = open_registry(os.environ.get("DATA_DIR", "/app/data"))
-    print("Версия 0.8: меню с кнопками включено. Автосводка в 20:00 МСК.", flush=True)
+    print("Версия 0.8.1: проверка чтения документов доступна кнопкой Документы.", flush=True)
     offset = None
     while not STOP.is_set():
         try:
@@ -345,6 +364,11 @@ def run():
                 text_input = message.get("text", "").strip()
                 owner_private = chat.get("type") == "private" and str(message.get("from", {}).get("id", "")) == admin_id
                 if owner_private and handle_groups(db,api,chat["id"],text_input,group_state):
+                    continue
+                if owner_private and text_input in {"📎 Документы", "/documents"}:
+                    report = document_report(db)
+                    for pos in range(0,len(report),3500):
+                        api("sendMessage", {"chat_id":chat["id"],"text":report[pos:pos+3500]})
                     continue
                 if owner_private and text_input == "📝 Сводка за сутки":
                     summary_confirmation = time.monotonic() + 120
@@ -428,7 +452,7 @@ def run():
                 if chat.get("type") == "private" and command and command[0].split("@")[0] in {"/start", "/status"}:
                     counts = db.execute("SELECT s.label,count(m.message_id) FROM sources s LEFT JOIN messages m ON m.chat_id=s.id WHERE s.active=1 GROUP BY s.id").fetchall()
                     stats = "\n".join(f"{cid}: {n} сообщений" for cid,n in counts) or "Пока нет сохранённых сообщений."
-                    api("sendMessage", {"chat_id": chat["id"], "text": "Симуро — секретарь · 0.8\n\nСобираю сообщения подключённых групп.\nСводки — в канале «Симуро — сводки с полей».\n\n🕗 Ежедневно в 20:00 МСК, если есть рабочие обновления.\nDOCX и текстовые PDF читаются. Голосовые, видео и сканы пока не распознаются." + ("\n\n" + stats + "\n\nВыбери действие кнопками ниже." if owner_private else "")})
+                    api("sendMessage", {"chat_id": chat["id"], "text": "Симуро — секретарь · 0.8.1\n\nСобираю сообщения подключённых групп.\nСводки — в канале «Симуро — сводки с полей».\n\n🕗 Ежедневно в 20:00 МСК, если есть рабочие обновления.\nDOCX и текстовые PDF читаются. Голосовые, видео и сканы пока не распознаются." + ("\n\n" + stats + "\n\nВыбери действие кнопками ниже." if owner_private else "")})
         except urllib.error.HTTPError as exc:
             if exc.code in (401, 409):
                 raise SystemExit(f"Telegram HTTP {exc.code}: проверьте токен или второй запущенный экземпляр бота.")
